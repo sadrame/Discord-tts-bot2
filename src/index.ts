@@ -1000,7 +1000,7 @@ client.on(Events.MessageCreate, async (message: Message) => {
       case "read": {
         let placeholder: Message | undefined;
         try { placeholder = await message.reply("🔍 Working..."); } catch { placeholder = undefined; }
-        await handleRead(guildId, message.guild!, textChannel, memberVC, null, args.find((a) => /^<?https?:/i.test(a)) ?? args[0] ?? "", message.author,
+        await handleRead(guildId, message.guild!, textChannel, memberVC, null, args.find((a) => /^<?https?:/i.test(a)) ?? message.attachments.first()?.url ?? args[0] ?? "", message.author,
           async (p) => {
             try {
               if (placeholder) return await placeholder.edit({ content: p.content, components: p.components ?? [] });

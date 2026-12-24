@@ -229,7 +229,7 @@ export async function fetchPageHtml(url: string, opts: { ao3?: boolean; extraHea
   const host  = new URL(url).hostname.replace("www.", "");
   const notes = [`direct: ${res.status ? `HTTP ${res.status}` : "no answer"}`];
   const backups: Array<[string, string, Record<string, string>]> = [
-    ["page reader",  `${READER_BASE}${target}`,  { "X-Return-Format": "html", Accept: "text/html", "User-Agent": CHROME_UA }],
+    ["page reader",  `${READER_BASE}${target}`,  { "X-Return-Format": "html", "X-No-Cache": "true", Accept: "text/html", "User-Agent": CHROME_UA }],
     ["web archive",  `${WAYBACK_BASE}${url}`,    { "User-Agent": CHROME_UA }],
   ];
   for (const [name, backupUrl, headers] of backups) {
@@ -238,13 +238,15 @@ export async function fetchPageHtml(url: string, opts: { ao3?: boolean; extraHea
       console.log(`[scrape] ${host}: direct request failed (${notes[0]}) — loaded it through the ${name} instead`);
       return r.html;
     }
-    notes.push(`${name}: ${r.status ? `HTTP ${r.status}` : "no answer"}`);
+    const got = r.status === 200 ? cleanText(cheerio.load(r.html)("title").first().text()).slice(0, 80) : "";
+    notes.push(`${name}: ${r.status ? `HTTP ${r.status}` : "no answer"}${got ? ` but got "${got}"` : ""}`);
   }
 
   const status = res.status || "no answer";
   throw new Error(
     (ao3
-      ? `AO3 is refusing requests from this server (${status}) and the backup routes couldn't load it either. `
+      ? `AO3 is refusing requests from this server (${status}) and the backup routes couldn't load it either. ` +
+        `You can still listen: on the AO3 page tap Download → HTML, then send that file here with \`!read\`. `
       : `${host} refused the request (${status}) and the backup routes couldn't load it either. `) +
     `This usually clears up on its own — try again in a few minutes, and make sure the link is public. (${notes.join("; ")})`
   );
@@ -315,6 +317,29 @@ function extractAo3(
   return { title: workTitle, paragraphs: allParagraphs, sections };
 }
 
+// ─── Uploaded AO3 downloads (.html) ──────────────────────────────────────────
+// AO3 → Download → HTML, then attach the file to `!read`. Nothing is requested from AO3,
+// so it still works when AO3 refuses this server.
+
+async function scrapeUploadedHtml(url: string): Promise<ScrapedChapter | null> {
+  const u = new URL(url);
+  if (!["cdn.discordapp.com", "media.discordapp.net"].includes(u.hostname) || !/\.html?$/i.test(u.pathname)) return null;
+
+  const res = await axios.get<string>(url, {
+    responseType: "text", transformResponse: (d) => d, timeout: 60_000, maxContentLength: 20 * 1024 * 1024,
+  });
+  const $ = cheerio.load(res.data);
+  const title = cleanText($("#preface h1").first().text()) || cleanText($("title").first().text()) || "Uploaded story";
+
+  const root = $("#chapters").first();
+  if (!root.length) throw new Error("That doesn't look like an AO3 HTML download. On AO3, use Download → HTML.");
+  root.find(".meta blockquote, .meta p, [id^='endnotes'], script, style").remove();   // summaries and author notes
+
+  const { paragraphs, sections } = extractParagraphs($, root, { hrAsSceneBreak: true });
+  if (paragraphs.length === 0) throw new Error("I couldn't find any story text in that file.");
+  return { title, content: paragraphs.join("\n\n"), url, paragraphs, sections };
+}
+
 // ─── Google Docs ─────────────────────────────────────────────────────────────
 // Works for docs shared as "Anyone with the link can view" and for docs
 // "Published to the web" (/d/e/.../pub). Private docs can't be read.
@@ -378,6 +403,9 @@ export async function scrapeChapter(url: string): Promise<ScrapedChapter> {
 
   const file = await scrapeFileUrl(url);          // direct .pdf / .txt links
   if (file) return file;
+
+  const upload = await scrapeUploadedHtml(url);   // AO3 download attached in Discord
+  if (upload) return upload;
 
   const hostname = new URL(url).hostname.replace("www.", "");
   const extra    = extraConfig(hostname);
