@@ -397,6 +397,33 @@ async function scrapeGoogleDoc(url: string, fetchUrl: string): Promise<ScrapedCh
   return { title, content: paragraphs.join("\n\n"), url, paragraphs, sections };
 }
 
+// ─── AshTLs (ashtlsrezero.site) ──────────────────────────────────────────────
+
+function extractAshTls(html: string, url: string): ScrapedChapter {
+  const $ = cheerio.load(html);
+  const title = cleanText($("h1").first().text()) || "Chapter";   // read before <header> is removed
+  $("script, style, nav, header, footer, aside, noscript, button, select").remove();
+
+  // The story is whichever block holds the most paragraph text directly (no reliance on class names)
+  const totals = new Map<any, number>();
+  $("p").each((_, p) => {
+    const parent = (p as any).parent;
+    totals.set(parent, (totals.get(parent) ?? 0) + $(p).text().length);
+  });
+  const best = [...totals.entries()].sort((a, b) => b[1] - a[1])[0];
+  if (!best) throw new Error("I couldn't find the chapter text. Send a chapter link (it has /read/ in it).");
+
+  const body = $(best[0]);
+  body.find("p").filter((_, p) => /^[✦✧\s]+$/.test($(p).text())).remove();   // decorative stars
+
+  const { paragraphs, sections } = extractParagraphs($, body, { hrAsSceneBreak: true });
+  if (paragraphs.length === 0) throw new Error("I couldn't find the chapter text on that AshTLs page.");
+  // start by saying the chapter name, like WCT pages do
+  const spoken  = [title, ...paragraphs];
+  const shifted = sections.map((s) => ({ ...s, startParagraph: s.startParagraph + 1 }));
+  return { title, content: spoken.join("\n\n"), url, paragraphs: spoken, sections: shifted };
+}
+
 export async function scrapeChapter(url: string): Promise<ScrapedChapter> {
   const gdoc = googleDocUrl(url);
   if (gdoc) return scrapeGoogleDoc(url, gdoc.fetchUrl);
@@ -411,6 +438,11 @@ export async function scrapeChapter(url: string): Promise<ScrapedChapter> {
   const extra    = extraConfig(hostname);
 
   const html = await fetchPageHtml(url, { ao3: hostname === "archiveofourown.org", ...(extra.headers ? { extraHeaders: extra.headers } : {}) });
+
+  if (hostname === "ashtlsrezero.site") {
+    if (!new URL(url).pathname.startsWith("/read/")) throw new Error("Open the chapter on AshTLs and send that link (it has /read/ in it).");
+    return extractAshTls(html, url);
+  }
 
   const $ = cheerio.load(html);
 
