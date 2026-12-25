@@ -3,6 +3,7 @@ import { writeFile, unlink } from "fs/promises";
 import { join } from "path";
 import { tmpdir } from "os";
 import { randomUUID } from "crypto";
+import { withTimeout } from "./util.js";
 import type { VoiceOption } from "./voices.js";
 import { DEFAULT_VOICE } from "./voices.js";
 import { elevenSynthesize, ElevenError } from "./eleven.js";
@@ -52,7 +53,7 @@ async function checkoutEngine(voiceId: string): Promise<PooledEngine> {
 
   if (pooled.voiceId !== voiceId) {
     try {
-      await pooled.engine.setMetadata(voiceId, EDGE_FORMAT);
+      await withTimeout(pooled.engine.setMetadata(voiceId, EDGE_FORMAT), 10_000, "Voice service connection");
       pooled.voiceId = voiceId;
       console.log(`[tts] connection set to voice: ${voiceId}`);
     } catch (err) {

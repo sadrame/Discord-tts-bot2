@@ -26,6 +26,7 @@ import type { VoiceOption } from "./voices.js";
 import { DEFAULT_VOICE, voiceDisplay } from "./voices.js";
 import { ElevenError, elevenEnabled } from "./eleven.js";
 import { kvGet, kvSet } from "./kv.js";
+import { withTimeout } from "./util.js";
 import { saveBookmark, clearBookmark } from "./bookmarks.js";
 import { changeTempo, toOpusOgg, opusEnabled } from "./media.js";
 import { planParagraphs, markerChunk, parseMarkerChunk, markerToFile, MARKER_MODES } from "./markers.js";
@@ -40,6 +41,14 @@ import type { ChapterSection } from "./scraper.js";
 const VOICE_READY_TIMEOUT_MS = Number(process.env["VOICE_READY_TIMEOUT_MS"]) || 60_000;
 // /join leaves again after this long if nobody starts a reading
 const STANDBY_TIMEOUT_MS = 10 * 60_000;
+
+// If a 1-second timer fires very late, the whole bot was frozen (slow host), not just one request
+let lastBeat = Date.now();
+setInterval(() => {
+  const late = Date.now() - lastBeat - 1_000;
+  lastBeat = Date.now();
+  if (late > 3_000) console.warn(`[stall] the whole bot froze for ${(late / 1000).toFixed(1)}s (host CPU/memory)`);
+}, 1_000);
 
 // ─── Session ──────────────────────────────────────────────────────────────────
 
@@ -458,16 +467,16 @@ export async function startReading(
 
   // Send initial "loading" embed
   try {
-    session.progressMsg = await (textChannel as any).send(
-      buildProgressPayload(session, voice, true)
-    );
+    const sent = (textChannel as any).send(buildProgressPayload(session, voice, true))
+      .then((m: DjsMessage) => { session.progressMsg = m; })
+      .catch(() => {});
+    await Promise.race([sent, sleep(5_000)]);       // never hold up the audio for a chat message
   } catch { /* non-fatal */ }
 
   // 5-second background timer for accurate wall-clock updates
   session.progressTimer = setInterval(() => {
     const s = sessions.get(guild.id);
     if (!s || s.stopped) return;
-    s.lastProgressEdit = 0; // bypass rate-limit on timer tick
     updateProgress(s).catch(() => {});
 
     // Autosave the listener's position every ~20s so a crash/restart/sleep loses almost nothing
@@ -717,16 +726,27 @@ function buildProgressPayload(session: ReadSession, voice: VoiceOption, loading 
   return { embeds: [embed], components };
 }
 
+const editing = new WeakSet<ReadSession>();   // sessions with a progress edit still on its way
+
+/** Never waits for Discord: a rate-limited edit can take minutes and must not pause the reading. */
 async function updateProgress(session: ReadSession): Promise<void> {
-  if (!session.progressMsg) return;
+  if (!session.progressMsg || editing.has(session)) return;     // don't pile up edits
   const now = Date.now();
-  if (now - session.lastProgressEdit < 4_500) return;
+  if (now - session.lastProgressEdit < 8_000) return;
   session.lastProgressEdit = now;
 
   const voice = getGuildVoice(session.guildId);
-  try {
-    await session.progressMsg.edit(buildProgressPayload(session, voice));
-  } catch { /* ignore — message may be deleted */ }
+  editing.add(session);
+  const old     = session.progressMsg;
+  const payload = buildProgressPayload(session, voice);
+  // Discord limits edits to messages over an hour old much more strictly, so start a fresh one before then
+  const refresh = now - old.createdTimestamp > 50 * 60_000;
+  const update  = refresh
+    ? (session.textChannel as any).send(payload).then((m: DjsMessage) => { session.progressMsg = m; return old.delete(); })
+    : old.edit(payload);
+  void Promise.resolve(update)
+    .catch(() => { /* ignore — message may be deleted */ })
+    .finally(() => editing.delete(session));
 }
 
 /** Force an immediate progress bar refresh, bypassing the rate limit.
@@ -754,7 +774,7 @@ async function finalizeProgress(session: ReadSession, stopped = false): Promise<
       .setTitle(`📖 ${session.title}`).setURL(safeUrl(session.url))
       .setDescription(`${bar}\n⏹️ Stopped at **${fmt(Math.min(elapsed, total))}** / ~${fmt(total)}`)
       .addFields({ name: "🎙️ Voice", value: `${flag} ${voiceDisplay(voice)}`, inline: true });
-    try { await session.progressMsg.edit({ embeds: [embed], components: [] }); } catch { /* ignore */ }
+    try { await withTimeout(session.progressMsg.edit({ embeds: [embed], components: [] }), 5_000, "final progress edit"); } catch { /* ignore */ }
     return;
   }
 
@@ -763,18 +783,27 @@ async function finalizeProgress(session: ReadSession, stopped = false): Promise<
     .setTitle(`📖 ${session.title}`).setURL(safeUrl(session.url))
     .setDescription(`${"▓".repeat(BAR_WIDTH)}\n✅ Finished! **${fmt(total)}**`)
     .addFields({ name: "🎙️ Voice", value: `${flag} ${voiceDisplay(voice)}`, inline: true });
-  try { await session.progressMsg.edit({ embeds: [embed], components: [] }); } catch { /* ignore */ }
+  try { await withTimeout(session.progressMsg.edit({ embeds: [embed], components: [] }), 5_000, "final progress edit"); } catch { /* ignore */ }
 }
 
 // ─── Pipeline ────────────────────────────────────────────────────────────────
 
 /** Wait for the player to go idle. Unlike a fixed timeout this survives long pauses. */
 async function waitForIdle(session: ReadSession): Promise<void> {
+  let silent = 0;
   while (!session.stopped) {
     try {
-      await entersState(session.player, AudioPlayerStatus.Idle, 30_000);
+      await entersState(session.player, AudioPlayerStatus.Idle, 10_000);
       return;
     } catch { /* still playing or paused — keep waiting */ }
+
+    // AutoPaused = the voice connection stopped taking audio. Reconnect instead of waiting it out.
+    silent = session.player.state.status === AudioPlayerStatus.AutoPaused ? silent + 1 : 0;
+    if (silent >= 2) {
+      silent = 0;
+      console.warn(`[voice] guild=${session.guildId} no audio going out for 20s — reconnecting voice`);
+      getVoiceConnection(session.guildId)?.rejoin();
+    }
   }
 }
 

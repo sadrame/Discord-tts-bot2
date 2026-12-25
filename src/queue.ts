@@ -76,7 +76,10 @@ export const mdLink = (item: { title: string; url: string }): string => `[${link
 const tagOf    = (item: QueueItem): string => createHash("sha1").update(`${item.url}|${item.requestedBy.id}`).digest("hex").slice(0, 10);
 
 async function say(q: GuildQueue, content: string): Promise<void> {
-  try { await (q.textChannel as unknown as { send: (o: unknown) => Promise<unknown> }).send({ content, allowedMentions: { parse: [] } }); }
+  try {
+    const sent = (q.textChannel as unknown as { send: (o: unknown) => Promise<unknown> }).send({ content, allowedMentions: { parse: [] } });
+    await withTimeout(sent, 5_000, "sending a status message");    // a slow chat message must not block the queue
+  }
   catch (err) { console.error("[queue] couldn't send message:", (err as Error).message); }
 }
 
