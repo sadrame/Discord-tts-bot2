@@ -828,6 +828,7 @@ async function prepareOpus(file: string, speed: number): Promise<string | null> 
 // with several servers reading at once that showed up as long pauses.
 const PREFETCH_SECONDS    = Math.max(2, Number(process.env["PREFETCH_SECONDS"]) || 40);
 const PREFETCH_MAX_CHUNKS = 14;
+const PARALLEL_CHUNKS     = 3;
 
 async function runPipeline(session: ReadSession): Promise<void> {
   const queue: ChunkResult[] = [];      // generated + encoded, waiting to play (in order)
@@ -838,19 +839,39 @@ async function runPipeline(session: ReadSession): Promise<void> {
   const bufferedSeconds = (): number =>
     queue.reduce((sum, c) => sum + chunkSeconds(session.allChunks[c.chunkIdx] ?? "", session.speed), 0);
 
+  // Several clips are made at once: short paragraphs at high speed play faster than one-at-a-time
+  // generation can deliver them. They still join the queue strictly in reading order.
+  const inflight: { epoch: number; job: Promise<ChunkResult | null> }[] = [];
+  const drop = (job: Promise<ChunkResult | null>): void => { void job.then((c) => c && discardResult(c)).catch(() => {}); };
+
+  const startJobs = (): void => {
+    while (inflight.length && inflight[0]!.epoch !== session.seekEpoch) drop(inflight.shift()!.job);
+    let ahead = bufferedSeconds();
+    for (let i = 0; i < inflight.length; i++) ahead += chunkSeconds(session.allChunks[session.chunkIndex + i] ?? "", session.speed);
+    while (
+      inflight.length < PARALLEL_CHUNKS && queue.length + inflight.length < PREFETCH_MAX_CHUNKS && ahead < PREFETCH_SECONDS &&
+      session.chunkIndex + inflight.length < session.allChunks.length
+    ) {
+      const idx = session.chunkIndex + inflight.length;
+      inflight.push({ epoch: session.seekEpoch, job: generateChunk(session, idx, session.seekEpoch) });
+      ahead += chunkSeconds(session.allChunks[idx] ?? "", session.speed);
+    }
+  };
+
   /** Keeps the queue topped up in the background while a clip plays. */
   const produce = async (): Promise<void> => {
     if (producing) return;
     producing = true;
     try {
-      while (!session.stopped && !session.paused && queue.length < PREFETCH_MAX_CHUNKS && bufferedSeconds() < PREFETCH_SECONDS) {
-        const startedAt = Date.now();
-        const chunk = await generateChunk(session);
-        if (!chunk) break;
-        const took = (Date.now() - startedAt) / 1000;
-        if (took > 8) console.warn(`[pipeline] guild=${session.guildId} slow audio: chunk ${chunk.chunkIdx} took ${took.toFixed(1)}s to prepare (queued ahead: ${queue.length})`);
-        if (session.stopped || chunk.epoch !== session.seekEpoch) { await discardResult(chunk); continue; }
-        queue.push(chunk);
+      while (!session.stopped && !session.paused) {
+        startJobs();
+        const head = inflight[0];
+        if (!head) break;
+        const chunk = await head.job;
+        inflight.shift();
+        if (session.stopped || head.epoch !== session.seekEpoch) { if (chunk) await discardResult(chunk); continue; }
+        session.chunkIndex++;                        // done (or given up on): move past it
+        if (chunk) queue.push(chunk);
       }
     } catch (err) {
       console.error("[pipeline] generator error:", err);
@@ -881,7 +902,7 @@ async function runPipeline(session: ReadSession): Promise<void> {
       const current = queue.shift();
       if (!current) {                                                              // still generating
         waitingSince ??= Date.now();
-        if (!warnedWait && Date.now() - waitingSince > 3_000) {
+        if (!warnedWait && Date.now() - waitingSince > 1_000) {
           warnedWait = true;
           console.warn(`[pipeline] guild=${session.guildId} waiting for audio — nothing ready (generator busy: ${producing}, next chunk ${session.chunkIndex}/${session.allChunks.length})`);
         }
@@ -932,6 +953,7 @@ async function runPipeline(session: ReadSession): Promise<void> {
       await updateProgress(session);
     }
   } finally {
+    inflight.splice(0).forEach((j) => drop(j.job));
     await Promise.all(queue.splice(0).map(discardResult));
   }
 
@@ -957,71 +979,67 @@ async function runPipeline(session: ReadSession): Promise<void> {
 const FALLBACK_THRESHOLD  = 3; // failures before switching to Jenny
 const MAX_CHUNK_ATTEMPTS  = 2; // attempts per chunk with the current voice before giving up on that chunk
 
-async function generateChunk(session: ReadSession): Promise<ChunkResult | null> {
-  outer: while (session.chunkIndex < session.allChunks.length) {
-    if (session.stopped) return null;
+/** Make one clip. null = skipped, stopped or no longer wanted. The producer moves chunkIndex along. */
+async function generateChunk(session: ReadSession, chunkIdx: number, epoch: number): Promise<ChunkResult | null> {
+  const startedAt = Date.now();
+  const text      = session.allChunks[chunkIdx]!;
+  let localFails  = 0;
 
-    // Peek — do NOT advance until we have a successful file
-    const chunkIdx = session.chunkIndex;
-    const epoch    = session.seekEpoch;
-    const text     = session.allChunks[chunkIdx]!;
-    let localFails = 0;
+  while (localFails < MAX_CHUNK_ATTEMPTS) {
+    if (session.stopped || session.seekEpoch !== epoch) return null;
 
-    while (localFails < MAX_CHUNK_ATTEMPTS) {
-      if (session.stopped) return null;
+    const capturedVersion = session.voiceVersion;
+    const voice           = getGuildVoice(session.guildId);
 
-      const capturedVersion = session.voiceVersion;
-      const voice           = getGuildVoice(session.guildId);
+    try {
+      const marker = parseMarkerChunk(text);
+      const file   = marker
+        ? await markerToFile(marker, getPrefs(session.guildId).markers, voice)
+        : await textToMp3File(text, voice, { expression: getPrefs(session.guildId).expression });
 
-      try {
-        const marker = parseMarkerChunk(text);
-        const file   = marker
-          ? await markerToFile(marker, getPrefs(session.guildId).markers, voice)
-          : await textToMp3File(text, voice, { expression: getPrefs(session.guildId).expression });
+      // Encode for playback now, while the previous clip is still playing
+      const speed    = session.speed;
+      const playFile = await prepareOpus(file, speed);
 
-        // Encode for playback now, while the previous clip is still playing
-        const speed    = session.speed;
-        const playFile = await prepareOpus(file, speed);
+      // A seek (or voice change) happened while this chunk was being generated → it's stale, start over
+      if (session.stopped || session.seekEpoch !== epoch) {
+        await cleanupFile(file);
+        if (playFile) await cleanupFile(playFile);
+        return null;
+      }
 
-        // A seek (or voice change) happened while this chunk was being generated → it's stale, start over
-        if (session.stopped || session.seekEpoch !== epoch) {
-          await cleanupFile(file);
-          if (playFile) await cleanupFile(playFile);
-          if (session.stopped) return null;
-          continue outer;
-        }
+      const took = (Date.now() - startedAt) / 1000;
+      if (took > 8) console.warn(`[pipeline] guild=${session.guildId} slow audio: chunk ${chunkIdx} took ${took.toFixed(1)}s to prepare`);
+      session.consecutiveSkips = 0;
+      return { file, chunkIdx, voiceVersion: capturedVersion, epoch, ...(playFile ? { playFile, playSpeed: speed } : {}) };
+    } catch (err) {
+      localFails++;
+      session.consecutiveSkips++;
+      // another clip being made alongside this one already switched voices: just retry with the new one
+      if (getGuildVoice(session.guildId).id !== voice.id) { localFails = 0; continue; }
+      console.error(`[generateChunk] chunk ${chunkIdx} attempt ${localFails} (${voice.label}): ${(err as Error).message}`);
 
-        session.chunkIndex++;          // advance only on success
+      // Fatal ElevenLabs problems (quota used up, bad key, voice not allowed) won't fix themselves,
+      // so fall back at once. Otherwise fall back after FALLBACK_THRESHOLD consecutive failures.
+      const fatalEleven = err instanceof ElevenError && err.fatal;
+      if ((fatalEleven || session.consecutiveSkips >= FALLBACK_THRESHOLD) && voice.id !== DEFAULT_VOICE.id) {
+        console.warn(`[generateChunk] switching from ${voice.label} to Jenny — retrying chunk ${chunkIdx}`);
+        guildVoices.set(session.guildId, DEFAULT_VOICE);        // temporary: your saved voice choice stays, and queued audio is kept
         session.consecutiveSkips = 0;
-        return { file, chunkIdx, voiceVersion: capturedVersion, epoch, ...(playFile ? { playFile, playSpeed: speed } : {}) };
-      } catch (err) {
-        localFails++;
-        session.consecutiveSkips++;
-        console.error(`[generateChunk] chunk ${chunkIdx} attempt ${localFails} (${voice.label}): ${(err as Error).message}`);
-
-        // Fatal ElevenLabs problems (quota used up, bad key, voice not allowed) won't fix themselves,
-        // so fall back at once. Otherwise fall back after FALLBACK_THRESHOLD consecutive failures.
-        const fatalEleven = err instanceof ElevenError && err.fatal;
-        if ((fatalEleven || session.consecutiveSkips >= FALLBACK_THRESHOLD) && voice.id !== DEFAULT_VOICE.id) {
-          console.warn(`[generateChunk] switching from ${voice.label} to Jenny — retrying chunk ${chunkIdx}`);
-          guildVoices.set(session.guildId, DEFAULT_VOICE);        // temporary: your saved voice choice stays, and queued audio is kept
-          session.consecutiveSkips = 0;
-          localFails = 0; // give Jenny fresh attempts on this chunk
-          const reason = fatalEleven ? `: ${(err as Error).message}` : " right now";
-          try {
-            await (session.textChannel as any).send(
-              `⚠️ Voice **${voice.label}** isn't available${reason} — switching to **Jenny** to continue reading.`
-            );
-          } catch { /* ignore */ }
-        }
+        localFails = 0; // give Jenny fresh attempts on this chunk
+        const reason = fatalEleven ? `: ${(err as Error).message}` : " right now";
+        try {
+          await (session.textChannel as any).send(
+            `⚠️ Voice **${voice.label}** isn't available${reason} — switching to **Jenny** to continue reading.`
+          );
+        } catch { /* ignore */ }
       }
     }
-
-    // Exhausted attempts on this chunk — skip it and move on (unless a seek moved us)
-    console.warn(`[generateChunk] skipping chunk ${chunkIdx} after ${MAX_CHUNK_ATTEMPTS} failed attempts`);
-    if (session.seekEpoch === epoch) session.chunkIndex++;
-    session.consecutiveSkips = 0;
   }
+
+  // Exhausted attempts on this chunk — skip it and move on (unless a seek moved us)
+  console.warn(`[generateChunk] skipping chunk ${chunkIdx} after ${MAX_CHUNK_ATTEMPTS} failed attempts`);
+  session.consecutiveSkips = 0;
   return null;
 }
 
